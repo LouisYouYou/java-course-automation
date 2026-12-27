@@ -1,0 +1,23 @@
+# Secrets & local environment config (NEVER commit .env.local)
+.env
+.env.*
+!.env.local.example
+
+# Embedded portable Python runtime & synced portal mirror
+runtime/
+portal/
+
+# Python artifacts & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Archives, logs & OS/editor metadata
+*.zip
+*.log
+.vscode/
+Thumbs.db
+Desktop.ini
+.DS_Store
