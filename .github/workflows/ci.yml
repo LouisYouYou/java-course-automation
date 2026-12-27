@@ -1,0 +1,34 @@
+name: Cross-Platform Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Syntax check & offline knowledge base verification
+        run: |
+          python -m py_compile portable_server.py pptx_tutorial.py java_teaching_kb.py
+          python -c "import java_teaching_kb as kb, pptx_tutorial, portable_server; assert len(kb.TOPICS) >= 24; print('Verified topics:', len(kb.TOPICS))"

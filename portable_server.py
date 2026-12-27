@@ -76,7 +76,7 @@ CLASSROOM_SOURCE_URL = get_config("CLASSROOM_SOURCE_URL", "http://127.0.0.1:5500
 TEXT_EXTS = {".txt", ".java", ".html", ".htm", ".css", ".js", ".json", ".md", ".svg", ".xml"}
 LARGE_FILE_LIMIT = 25 * 1024 * 1024  # 25 MB
 DEPLOY_EXCLUDE_FILES = {"AGENTS.md", "assets/automation-studio.js", "generated/deploy-history.json"}
-DEPLOY_EXCLUDE_DIRS = {"node_modules", ".git", "automation", "scripts", "runtime"}
+DEPLOY_EXCLUDE_DIRS = {"node_modules", ".git", ".agents", "automation", "scripts", "runtime"}
 DEPLOY_EXCLUDE_EXTS = {".exe", ".dmg", ".msi", ".log", ".zip"}
 
 os.makedirs(GENERATED_DIR, exist_ok=True)
