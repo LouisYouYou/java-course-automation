@@ -14,9 +14,11 @@ __pycache__/
 .venv/
 venv/
 
-# Archives, logs & OS/editor metadata
+# Archives, logs, compiled macOS bundle & OS/editor metadata
 *.zip
 *.log
+logs/
+*.app/
 .vscode/
 Thumbs.db
 Desktop.ini
