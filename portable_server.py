@@ -12,12 +12,15 @@ import datetime
 import difflib
 import hashlib
 import html
+import http.client
 import http.server
 import json
 import mimetypes
 import os
 import re
+import signal
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -57,10 +60,24 @@ def get_config(key: str, default: str = "") -> str:
     return load_env_local().get(key, "").strip() or default
 
 
-_portal_cfg = get_config("PORTAL_DIR", "")
-PORTAL_DIR = os.path.abspath(
-    _portal_cfg if os.path.isabs(_portal_cfg) else os.path.join(BASE_DIR, _portal_cfg or "portal")
-)
+def _resolve_portal_dir() -> str:
+    cfg = get_config("PORTAL_DIR", "")
+    if cfg:
+        return os.path.abspath(cfg if os.path.isabs(cfg) else os.path.join(BASE_DIR, cfg))
+    candidates = [
+        os.path.join(BASE_DIR, "portal"),
+        os.path.join(BASE_DIR, "..", "java-course-portal"),
+        os.path.join(BASE_DIR, "..", "..", "01-web-and-apps", "java-course-portal"),
+    ]
+    for cand in candidates:
+        full = os.path.abspath(cand)
+        if os.path.isfile(os.path.join(full, "index.html")):
+            return full
+    return os.path.abspath(os.path.join(BASE_DIR, "portal"))
+
+
+PORTAL_DIR = _resolve_portal_dir()
+AUTOMATION_STUDIO_JS_PATH = os.path.join(BASE_DIR, "automation_studio.js")
 GENERATED_DIR = os.path.join(PORTAL_DIR, "generated")
 UPLOADS_DIR = os.path.join(GENERATED_DIR, "uploads")
 GEN_INDEX_PATH = os.path.join(GENERATED_DIR, "index.json")
@@ -75,8 +92,31 @@ CLASSROOM_SOURCE_URL = get_config("CLASSROOM_SOURCE_URL", "http://127.0.0.1:5500
 
 TEXT_EXTS = {".txt", ".java", ".html", ".htm", ".css", ".js", ".json", ".md", ".svg", ".xml"}
 LARGE_FILE_LIMIT = 25 * 1024 * 1024  # 25 MB
-DEPLOY_EXCLUDE_FILES = {"AGENTS.md", "assets/automation-studio.js", "generated/deploy-history.json"}
-DEPLOY_EXCLUDE_DIRS = {"node_modules", ".git", ".agents", "automation", "scripts", "runtime"}
+DEPLOY_EXCLUDE_FILES = {
+    "AGENTS.md",
+    "README.md",
+    ".gitignore",
+    ".DS_Store",
+    "Thumbs.db",
+    "Desktop.ini",
+    "package.json",
+    "package-lock.json",
+    "server.mjs",
+    "start-local.bat",
+    "assets/automation-studio.js",
+    "generated/deploy-history.json",
+}
+DEPLOY_EXCLUDE_DIRS = {
+    "node_modules",
+    ".git",
+    ".vercel",
+    ".agents",
+    ".vscode",
+    "__pycache__",
+    "automation",
+    "scripts",
+    "runtime",
+}
 DEPLOY_EXCLUDE_EXTS = {".exe", ".dmg", ".msi", ".log", ".zip"}
 
 os.makedirs(GENERATED_DIR, exist_ok=True)
@@ -143,225 +183,63 @@ def save_course_data(prefix, data, suffix):
 
 
 # ---------------------------------------------------------------------------
-# Java Line-by-Line Analyzer & Tutorial HTML Generator
+# Java Line-by-Line Analyzer & Lab 25 Visual Beginner Guide PDF Generator
+# (直接由 pdf_visual_guide.py 驅動：智慧生成頁面模式 ＋ 完全步驟 ＋ 新手完全圖解版)
 # ---------------------------------------------------------------------------
+def _load_pdf_visual_engine():
+    if BASE_DIR not in sys.path:
+        sys.path.insert(0, BASE_DIR)
+    try:
+        import pdf_visual_guide as pvg
+        return pvg
+    except Exception as e:
+        raise RuntimeError(f"無法載入 pdf_visual_guide.py 模組：{e}") from e
+
+
 def analyze_java_line(line: str, line_no: int):
-    t = line.strip()
-    if not t:
-        return None
-    if t.startswith("//"):
-        return {"line": line_no, "tag": "單行註解", "summary": f"說明註解：{t[2:].strip()[:36]}", "detail": f"單行註解（`{t}`），僅供閱讀理解，編譯器不會執行。"}
-    if t.startswith("/*") or t.startswith("*") or t.startswith("*/"):
-        return {"line": line_no, "tag": "多行註解", "summary": "區塊註解說明", "detail": f"多行註解內容（`{t}`），協助記錄程式邏輯與重點。"}
-    if t.startswith("import "):
-        return {"line": line_no, "tag": "匯入套件", "summary": f"匯入類別 `{t}`", "detail": "引入外部套件類別，讓下方程式碼可直接寫簡稱而不必寫完整套件名稱（FQCN）。"}
-    if re.match(r"^(public\s+)?class\s+\w+", t):
-        cname = re.search(r"class\s+(\w+)", t).group(1)
-        return {"line": line_no, "tag": "類別宣告", "summary": f"宣告類別 `{cname}`", "detail": f"定義名為 `{cname}` 的 Java 類別；若為 `public class`，檔名須與 `{cname}.java` 完全一致。"}
-    if "void main(" in t:
-        return {"line": line_no, "tag": "程式進入點", "summary": "定義程式起點 `main` 方法", "detail": "JVM 執行 `java 類別名` 時，會從 `public static void main(String[] args)` 開始由上而下執行。"}
-    if re.search(r"\bthis\s*\(", t):
-        return {"line": line_no, "tag": "建構式串接", "summary": "呼叫同類別另一個多載建構式 `this(...)`", "detail": "Java 規定 `this(...)` 必須寫在建構式第一行，用來借用完整建構式的初始化邏輯、避免重複程式碼。"}
-    if re.search(r"\bthis\.\w+\s*=", t):
-        return {"line": line_no, "tag": "this 關鍵字", "summary": "透過 `this.` 設定物件欄位", "detail": "當參數與物件欄位同名時，`this.欄位` 明確指向 Heap 中物件本身的屬性，避免被區域參數遮蔽。"}
-    if "System.out.print" in t:
-        return {"line": line_no, "tag": "標準輸出", "summary": "將結果印出至終端機（Console）", "detail": "`System.out.println` 印出後會自動換行；`print` 則停在同一行等待後續輸出或輸入。"}
-    if "Scanner" in t and "new " in t:
-        return {"line": line_no, "tag": "建立輸入物件", "summary": "建立 `Scanner` 讀取鍵盤輸入", "detail": "連結標準輸入流 `System.in`，之後可用 `nextInt()`、`next()`、`nextDouble()` 讀取使用者資料。"}
-    if re.search(r"\.equals\s*\(", t):
-        return {"line": line_no, "tag": "內容比較 (.equals)", "summary": "使用 `.equals()` 比對物件內容值", "detail": "物件（`String`、`Double` 等）用 `==` 比的是記憶體位址；比內容相等一律改用 `.equals()`。"}
-    if re.match(r"^(else\s+)?if\s*\(", t):
-        return {"line": line_no, "tag": "條件判斷", "summary": f"條件分支 `{t[:45]}`", "detail": "括號內布林條件成立時才進入此區塊；多級門檻判斷應由高往低寫，避免被低門檻攔截。"}
-    if t.startswith("else"):
-        return {"line": line_no, "tag": "保底分支", "summary": "其餘情況執行 `else` 區塊", "detail": "當上方所有 `if / else if` 條件皆不成立時執行此保底邏輯。"}
-    if t.startswith("switch"):
-        return {"line": line_no, "tag": "多向分支", "summary": "以 `switch` 依固定代號分流", "detail": "傳統 `case` 結尾記得加 `break;` 避免貫穿（fall-through）執行到下一個選項。"}
-    if t.startswith("for") or t.startswith("while") or t.startswith("do"):
-        return {"line": line_no, "tag": "迴圈控制", "summary": f"重複執行區塊 `{t[:45]}`", "detail": "重複執行區塊內敘述直到條件為 `false`；請確認迴圈內有正確更新計數器或重新讀取輸入。"}
-    if t.startswith("break") or t.startswith("continue"):
-        return {"line": line_no, "tag": "流程跳轉", "summary": f"跳轉控制 `{t}`", "detail": "`break` 會立即結束迴圈（或跳出指定標籤外層）；`continue` 則跳過本輪剩餘程式進入下一輪。"}
-    if t.startswith("return"):
-        return {"line": line_no, "tag": "回傳結果", "summary": f"回傳值給呼叫端 `{t}`", "detail": "結束目前方法並將計算結果交回呼叫端參與後續運算或輸出。"}
-    if re.search(r"\bnew\s+[A-Z]\w*\s*\(", t):
-        return {"line": line_no, "tag": "建立物件 (new)", "summary": f"在 Heap 配置新物件：`{t[:45]}`", "detail": "透過 `new` 在 Heap 記憶體建立物件實例並呼叫對應參數的建構式完成初始化。"}
-    if re.match(r"^(public|private|protected)?\s*(static\s+)?(void|int|double|float|long|boolean|String|char)\s+\w+\s*\(", t):
-        return {"line": line_no, "tag": "方法定義", "summary": f"定義方法 `{t[:48]}`", "detail": "封裝可重複呼叫的功能；`void` 代表只執行動作不回傳，其他型別則須用 `return` 回傳值。"}
-    if re.match(r"^(int|double|float|long|boolean|String|char|LocalDate|Double|Integer)\s+\w+", t):
-        return {"line": line_no, "tag": "變數／欄位宣告", "summary": f"宣告資料：`{t[:48]}`", "detail": "配置指定型別的變數或物件欄位；類別欄位會自動賦預設值（0 / null / false），方法內區域變數則須手動初始化。"}
-    if t in ("{", "}"):
-        return None
-    return {"line": line_no, "tag": "敘述與運算", "summary": f"執行：`{t[:48]}`", "detail": f"依序執行此行運算或方法呼叫：`{t}`。"}
+    return _load_pdf_visual_engine().analyze_java_line(line, line_no)
 
 
 def detect_concepts(code: str):
-    concepts = []
-    checks = [
-        ("物件導向類別設計", r"\bclass\s+\w+"),
-        ("main 進入點", r"void\s+main\s*\("),
-        ("物件實例化 (new)", r"\bnew\s+[A-Z]\w*\("),
-        ("this 關鍵字與串接", r"\bthis[\.\(]"),
-        ("包裝類別與 AutoBoxing", r"\b(Double|Integer|Boolean)\b"),
-        ("內容比較 (.equals)", r"\.equals\s*\("),
-        ("Scanner 鍵盤輸入", r"\bScanner\b"),
-        ("條件判斷 (if / switch)", r"\b(if|switch)\s*\("),
-        ("迴圈控制 (for / while)", r"\b(for|while)\s*\("),
-        ("有回傳值方法 (return)", r"\breturn\b"),
-        ("標準輸出 (System.out)", r"System\.out\."),
-    ]
-    for label, pat in checks:
-        if re.search(pat, code):
-            concepts.append(label)
-    return concepts or ["Java 基礎語法"]
+    return _load_pdf_visual_engine().detect_concepts(code)
 
 
 def extract_code_blocks_from_text(pages_text):
-    sections = []
-    all_concepts = []
-    total_explained = 0
-    code_count = 0
+    return _load_pdf_visual_engine().extract_code_blocks_from_text(pages_text)
 
-    java_line_re = re.compile(
-        r"^\s*(public\s+|private\s+|protected\s+)?(class\s+\w+|static\s+|void\s+|int\s+|double\s+|String\s+|boolean\s+|System\.out|Scanner\b|import\s+|if\s*\(|else\b|for\s*\(|while\s*\(|switch\s*\(|case\s+|return\b|this[\.\(]|new\s+[A-Z]|\{|\}|//|/\*)"
+
+def render_tutorial_html(title, source_name, num_pages, sections, concepts, target_day_num: int = 10, full_text: str = ""):
+    pvg = _load_pdf_visual_engine()
+    html_doc, _ = pvg.render_visual_beginner_guide_html(
+        title=title,
+        source_name=source_name,
+        num_pages=num_pages,
+        sections=sections,
+        concepts=concepts,
+        target_day_num=target_day_num,
+        full_text=full_text,
     )
-
-    for idx, ptext in enumerate(pages_text, start=1):
-        lines = [ln.rstrip() for ln in ptext.replace("\r\n", "\n").split("\n")]
-        heading = f"第 {idx} 頁重點"
-        for ln in lines[:8]:
-            s = ln.strip()
-            if len(s) >= 3 and not java_line_re.match(s):
-                heading = s[:64]
-                break
-
-        blocks = []
-        cur = []
-        for ln in lines:
-            if java_line_re.match(ln) or (cur and ln.strip() and (";" in ln or "{" in ln or "}" in ln or "=" in ln)):
-                cur.append(ln)
-            else:
-                if len(cur) >= 3:
-                    code_str = "\n".join(cur)
-                    lbl = [x for x in (analyze_java_line(l, i + 1) for i, l in enumerate(cur)) if x]
-                    cpts = detect_concepts(code_str)
-                    for c in cpts:
-                        if c not in all_concepts:
-                            all_concepts.append(c)
-                    code_count += 1
-                    total_explained += len(lbl)
-                    blocks.append({
-                        "title": f"程式區塊 #{code_count}",
-                        "code": code_str,
-                        "lineCount": len(cur),
-                        "concepts": cpts,
-                        "lineByLine": lbl,
-                    })
-                cur = []
-        if len(cur) >= 3:
-            code_str = "\n".join(cur)
-            lbl = [x for x in (analyze_java_line(l, i + 1) for i, l in enumerate(cur)) if x]
-            cpts = detect_concepts(code_str)
-            for c in cpts:
-                if c not in all_concepts:
-                    all_concepts.append(c)
-            code_count += 1
-            total_explained += len(lbl)
-            blocks.append({
-                "title": f"程式區塊 #{code_count}",
-                "code": code_str,
-                "lineCount": len(cur),
-                "concepts": cpts,
-                "lineByLine": lbl,
-            })
-
-        sections.append({
-            "heading": heading,
-            "pageStart": idx,
-            "rawText": ptext.strip()[:1200],
-            "codeBlocks": blocks,
-        })
-
-    return sections, all_concepts, code_count, total_explained
-
-
-def render_tutorial_html(title, source_name, num_pages, sections, concepts):
-    esc = html.escape
-    sec_html = []
-    for s in sections:
-        blocks_html = []
-        for b in s["codeBlocks"]:
-            rows = []
-            lbl_map = {x["line"]: x for x in b["lineByLine"]}
-            for i, ln in enumerate(b["code"].split("\n"), start=1):
-                note = lbl_map.get(i)
-                note_html = (
-                    f"<div class='note'><span class='tag'>{esc(note['tag'])}</span> <strong>{esc(note['summary'])}</strong> — {esc(note['detail'])}</div>"
-                    if note else ""
-                )
-                rows.append(f"<tr><td class='ln'>{i}</td><td><code>{esc(ln)}</code>{note_html}</td></tr>")
-            blocks_html.append(
-                f"<div class='code-card'><div class='code-head'><strong>{esc(b['title'])}</strong><span>{b['lineCount']} 行 · {esc('、'.join(b['concepts'][:4]))}</span></div>"
-                f"<table><tbody>{''.join(rows)}</tbody></table></div>"
-            )
-        text_fallback = (
-            f"<pre class='raw-text'>{esc(s['rawText'])}</pre>"
-            if not blocks_html and s["rawText"] else ""
-        )
-        sec_html.append(
-            f"<section class='sec'><h2>P.{s['pageStart']} · {esc(s['heading'])}</h2>{''.join(blocks_html)}{text_fallback}</section>"
-        )
-
-    pills = "".join(f"<span class='pill'>{esc(c)}</span>" for c in concepts)
-    return f"""<!doctype html>
-<html lang="zh-Hant">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)}｜JAVA共學趣 逐行詳解</title>
-<style>
-  body {{ margin:0; font:15px/1.7 "Microsoft JhengHei", system-ui, sans-serif; background:#f4f7fb; color:#0f172a; }}
-  header {{ background:#0f172a; color:#fff; padding:26px 24px; border-bottom:4px solid #0284c7; }}
-  header h1 {{ margin:0 0 6px; font-size:24px; }}
-  header p {{ margin:0; color:#cbd5e1; font-size:13.5px; }}
-  main {{ max-width:1040px; margin:20px auto; padding:0 16px 40px; }}
-  .pills {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }}
-  .pill {{ background:rgba(56,189,248,.18); color:#7dd3fc; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; }}
-  .sec {{ background:#fff; border:1px solid #dbe3ee; border-radius:14px; padding:18px 20px; margin-bottom:16px; }}
-  .sec h2 {{ margin:0 0 12px; font-size:17px; color:#0369a1; border-left:4px solid #0284c7; padding-left:10px; }}
-  .code-card {{ border:1px solid #cbd5e1; border-radius:10px; overflow:hidden; margin-bottom:14px; }}
-  .code-head {{ background:#0f172a; color:#e2e8f0; padding:8px 12px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:12.5px; }}
-  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-  td {{ padding:6px 10px; border-bottom:1px solid #e2e8f0; vertical-align:top; }}
-  td.ln {{ width:38px; text-align:right; color:#64748b; background:#f8fafc; font-family:monospace; user-select:none; }}
-  code {{ font-family:"JetBrains Mono", Consolas, monospace; white-space:pre-wrap; word-break:break-word; }}
-  .note {{ margin-top:4px; padding:5px 8px; background:#f0f9ff; border-left:3px solid #0284c7; border-radius:4px; font-size:12.5px; color:#334155; }}
-  .tag {{ display:inline-block; background:#0284c7; color:#fff; padding:1px 6px; border-radius:999px; font-size:11px; margin-right:4px; }}
-  .raw-text {{ white-space:pre-wrap; background:#f8fafc; padding:12px; border-radius:8px; border:1px solid #e2e8f0; font-size:13px; color:#334155; }}
-</style>
-</head>
-<body>
-<header>
-  <h1>{esc(title)}</h1>
-  <p>來源 PDF：{esc(source_name)} · 共 {num_pages} 頁 · 由 JAVA共學趣 Portable 自動化中心產生</p>
-  <div class="pills">{pills}</div>
-</header>
-<main>{''.join(sec_html)}</main>
-</body>
-</html>"""
+    return html_doc
 
 
 def parse_pdf_bytes_and_generate(pdf_bytes: bytes, source_filename: str, title: str = "", target_day_num: int = 10, add_to_course: bool = True):
-    try:
-        import io
-        from pypdf import PdfReader
-    except Exception as e:
-        raise RuntimeError(f"無法載入 pypdf 模組：{e}") from e
+    pvg = _load_pdf_visual_engine()
+    res = pvg.generate_pdf_visual_guide(
+        pdf_bytes=pdf_bytes,
+        source_filename=source_filename,
+        title=title,
+        target_day_num=target_day_num,
+    )
 
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    pages_text = [(p.extract_text() or "") for p in reader.pages]
-    num_pages = len(pages_text)
+    clean_title = res["title"]
+    html_content = res["html"]
+    num_pages = res["numPages"]
+    sections = res["sections"]
+    concepts = res["concepts"]
+    code_count = res["codeCount"]
+    total_explained = res["totalExplained"]
+    meta = res["meta"]
 
-    sections, concepts, code_count, total_explained = extract_code_blocks_from_text(pages_text)
-    clean_title = title.strip() or os.path.splitext(source_filename)[0]
     slug = re.sub(r'[\\/:*?"<>|\s]+', "_", clean_title).strip("_") or f"pdf_{int(time.time())}"
 
     upload_path = os.path.join(UPLOADS_DIR, os.path.basename(source_filename))
@@ -370,7 +248,6 @@ def parse_pdf_bytes_and_generate(pdf_bytes: bytes, source_filename: str, title: 
 
     out_name = f"{slug}_tutorial.html"
     out_path = os.path.join(GENERATED_DIR, out_name)
-    html_content = render_tutorial_html(clean_title, source_filename, num_pages, sections, concepts)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(html_content)
 
@@ -378,6 +255,10 @@ def parse_pdf_bytes_and_generate(pdf_bytes: bytes, source_filename: str, title: 
     url_path = "/generated/" + urllib.parse.quote(out_name)
     record = {
         "slug": slug,
+        "kind": "pdf-visual-guide",
+        "generatorMode": meta.get("generatorMode", "visual_beginner_guide"),
+        "docMode": meta.get("docMode", "oop_lab"),
+        "docModeBadge": meta.get("docModeBadge", "完全步驟＋新手完全圖解版"),
         "title": clean_title,
         "sourceFileName": os.path.basename(source_filename),
         "sourcePdfRelPath": f"generated/uploads/{os.path.basename(source_filename)}",
@@ -385,6 +266,9 @@ def parse_pdf_bytes_and_generate(pdf_bytes: bytes, source_filename: str, title: 
         "url": url_path,
         "numPages": num_pages,
         "sectionCount": len(sections),
+        "stepCount": meta.get("stepCount", 0),
+        "svgCount": meta.get("svgCount", 0),
+        "quizCount": meta.get("quizCount", 0),
         "codeBlockCount": code_count,
         "totalExplainedLines": total_explained,
         "concepts": concepts,
@@ -409,7 +293,7 @@ def parse_pdf_bytes_and_generate(pdf_bytes: bytes, source_filename: str, title: 
                 "number": target_day_num,
                 "title": f"Day {target_day_num}｜{clean_title}",
                 "shortTitle": clean_title[:16],
-                "summary": f"透過自動化中心新增 Day {target_day_num} 單元教材與逐行詳解。",
+                "summary": f"透過自動化中心新增 Day {target_day_num} 完全步驟＋新手完全圖解版教材。",
                 "objectives": [f"研讀並演練 {clean_title}"],
                 "notes": [],
                 "hasExamHtml": False,
@@ -427,8 +311,11 @@ def parse_pdf_bytes_and_generate(pdf_bytes: bytes, source_filename: str, title: 
             "kind": "html",
             "ext": "html",
             "sizeBytes": record["sizeBytes"],
-            "label": f"📘 {clean_title}（互動逐行詳解）",
-            "desc": f"由 {record['sourceFileName']} 自動解析（{num_pages} 頁、{code_count} 段程式、{total_explained} 行詳解）",
+            "label": f"🗺️ {clean_title}（完全步驟＋新手完全圖解版）",
+            "desc": (
+                f"由 {record['sourceFileName']} 智慧生成（{meta.get('stepCount', 0)} 步圖解、"
+                f"{meta.get('svgCount', 0)} 張 SVG、{code_count} 段程式、{total_explained} 行詳解與即時記憶體模擬器）"
+            ),
         })
         save_course_data(prefix, data, suffix)
         course_reg = {"dayId": day_id, "relPath": rel_path}
@@ -437,6 +324,7 @@ def parse_pdf_bytes_and_generate(pdf_bytes: bytes, source_filename: str, title: 
         "ok": True,
         "record": record,
         "courseRegistration": course_reg,
+        "meta": meta,
         "preview": {"sections": [{"heading": s["heading"], "pageStart": s["pageStart"], "codeBlocks": [{"title": b["title"], "lineCount": b["lineCount"], "concepts": b["concepts"]} for b in s["codeBlocks"]]} for s in sections]},
     }
 
@@ -682,12 +570,150 @@ def generate_pptx_from_local(rel_path, title="", target_day_num=None, add_to_cou
                                          add_to_course=add_to_course, companion_dir=os.path.dirname(p))
 
 
+_SSL_CAFILE_CACHE = None
+
+
+def _resolve_ssl_cafile():
+    """尋找有效的系統根憑證束（修正 macOS Python.org 預設缺少 CA bundle 問題）。"""
+    global _SSL_CAFILE_CACHE
+    if _SSL_CAFILE_CACHE is not None:
+        return _SSL_CAFILE_CACHE or None
+
+    candidates = []
+    env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
+    if env_ca:
+        candidates.append(env_ca)
+
+    default_ca = ssl.get_default_verify_paths().cafile
+    if default_ca:
+        candidates.append(default_ca)
+
+    try:
+        import certifi
+        candidates.append(certifi.where())
+    except Exception:
+        pass
+
+    candidates.extend([
+        "/etc/ssl/cert.pem",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+        "/usr/local/etc/openssl@3/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ])
+
+    for cafile in candidates:
+        if cafile and os.path.isfile(cafile):
+            try:
+                ssl.create_default_context(cafile=cafile)
+                _SSL_CAFILE_CACHE = cafile
+                return cafile
+            except Exception:
+                continue
+
+    _SSL_CAFILE_CACHE = ""
+    return None
+
+
+def create_ssl_context():
+    """建立獨立且已驗證的 SSLContext（多執行緒各自獨立使用，避免 OpenSSL 狀態競爭）。"""
+    cafile = _resolve_ssl_cafile()
+    if cafile:
+        return ssl.create_default_context(cafile=cafile)
+    return ssl.create_default_context()
+
+
+def get_ssl_context():
+    return create_ssl_context()
+
+
+class _VercelKeepAliveClient:
+    """使用 HTTP/1.1 Keep-Alive 長連線與自動指數退避重試呼叫 Vercel REST API，
+    避免數百檔案同時建立冷 TLS 握手造成 handshake timeout。"""
+
+    def __init__(self, token: str, host: str = "api.vercel.com"):
+        self.token = token
+        self.host = host
+        self._local = threading.local()
+        self._conns = []
+        self._lock = threading.Lock()
+
+    def _get_conn(self, timeout: int):
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            ctx = create_ssl_context()
+            conn = http.client.HTTPSConnection(self.host, 443, timeout=timeout, context=ctx)
+            self._local.conn = conn
+            with self._lock:
+                self._conns.append(conn)
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except Exception:
+                    pass
+        return conn
+
+    def _reset_conn(self):
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+
+    def close_all(self):
+        with self._lock:
+            for c in self._conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            self._conns.clear()
+
+    def request(self, method: str, path: str, body: bytes = None, headers: dict = None, timeout: int = 60, retries: int = 4):
+        req_headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Connection": "keep-alive",
+            "User-Agent": "JavaCoursePortal-Portable/1.1",
+        }
+        if headers:
+            req_headers.update(headers)
+        if body is not None and "Content-Length" not in req_headers:
+            req_headers["Content-Length"] = str(len(body))
+
+        last_err = None
+        for attempt in range(retries):
+            try:
+                conn = self._get_conn(timeout)
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                # Retry on rate limit or transient 5xx
+                if status in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                    self._reset_conn()
+                    time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+                    continue
+                return status, raw
+            except (TimeoutError, socket.timeout, ssl.SSLError, http.client.HTTPException, ConnectionError, OSError) as e:
+                last_err = e
+                self._reset_conn()
+                if attempt < retries - 1:
+                    time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+                    continue
+                raise RuntimeError(f"Vercel 連線逾時或中斷（重試 {retries} 次仍失敗）：{e}") from e
+        raise RuntimeError(f"Vercel API 請求失敗：{last_err}")
+
+
 # ---------------------------------------------------------------------------
 # Remote Classroom Scanner, Diff & Local Sync
 # ---------------------------------------------------------------------------
 def http_fetch_bytes(url: str, timeout=15):
     req = urllib.request.Request(url, headers={"User-Agent": "JavaCoursePortal-Portable/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
         return resp.read(), resp.headers
 
 
@@ -940,6 +966,8 @@ def run_vercel_deploy(mode="preview", reason="Portable 手動部署", generated_
     for root, dirs, filenames in os.walk(PORTAL_DIR):
         dirs[:] = [d for d in dirs if d not in DEPLOY_EXCLUDE_DIRS]
         for fn in filenames:
+            if fn == ".env" or fn.startswith(".env."):
+                continue
             ext = os.path.splitext(fn)[1].lower()
             if ext in DEPLOY_EXCLUDE_EXTS:
                 continue
@@ -956,63 +984,90 @@ def run_vercel_deploy(mode="preview", reason="Portable 手動部署", generated_
                 data = txt.encode("utf-8")
             items.append((rel, sha1_bytes(data), len(data), data))
 
+    client = _VercelKeepAliveClient(token)
+    files_path = f"/v2/files?{team_q}" if team_q else "/v2/files"
+    dep_create_q = f"{team_q}&skipAutoDetectionConfirmation=1" if team_q else "skipAutoDetectionConfirmation=1"
+    dep_create_path = f"/v13/deployments?{dep_create_q}"
+
+    manifest_files = [{"file": rel, "sha": sha, "size": size} for rel, sha, size, _ in items]
+    sha_to_item = {}
+    for it in items:
+        sha_to_item.setdefault(it[1], it)
+
     def upload_one(it):
         rel, sha, size, data = it
-        url = f"https://api.vercel.com/v2/files?{team_q}" if team_q else "https://api.vercel.com/v2/files"
-        req = urllib.request.Request(
-            url, data=data, method="POST",
+        status, raw = client.request(
+            "POST",
+            files_path,
+            body=data,
             headers={
-                "Authorization": f"Bearer {token}",
                 "Content-Type": "application/octet-stream",
                 "x-vercel-digest": sha,
-                "Content-Length": str(size),
             },
+            timeout=90,
+            retries=4,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                resp.read()
-        except urllib.error.HTTPError as e:
-            if e.code != 409:
-                raise RuntimeError(f"Upload {rel} HTTP {e.code}") from e
-        return {"file": rel, "sha": sha, "size": size}
+        if status not in (200, 201, 409):
+            msg = raw.decode("utf-8", errors="replace")[:200]
+            raise RuntimeError(f"Upload {rel} HTTP {status}: {msg}")
+        return sha
 
     try:
-        uploaded = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-            for res in ex.map(upload_one, items):
-                uploaded.append(res)
-
         payload = {
             "name": project_name,
             "project": project_id,
             "projectSettings": {"framework": None},
-            "files": uploaded,
+            "files": manifest_files,
         }
         if mode == "prod":
             payload["target"] = "production"
+        payload_bytes = json.dumps(payload).encode("utf-8")
 
-        dep_create_q = f"{team_q}&skipAutoDetectionConfirmation=1" if team_q else "skipAutoDetectionConfirmation=1"
-        req = urllib.request.Request(
-            f"https://api.vercel.com/v13/deployments?{dep_create_q}",
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            dep = json.loads(resp.read().decode("utf-8"))
+        # 1. 先送輕量檔案清單 (manifest-first)，只上傳 Vercel 尚未快取的新增/異動 SHA
+        dep = None
+        uploaded_count = 0
+        for round_idx in range(3):
+            status, raw = client.request(
+                "POST",
+                dep_create_path,
+                body=payload_bytes,
+                headers={"Content-Type": "application/json"},
+                timeout=60,
+                retries=4,
+            )
+            resp_obj = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+            if status in (200, 201) and resp_obj.get("id"):
+                dep = resp_obj
+                break
+
+            err_info = resp_obj.get("error") if isinstance(resp_obj.get("error"), dict) else {}
+            missing = err_info.get("missing") or resp_obj.get("missing")
+            if status == 400 and (err_info.get("code") == "missing_files" or missing) and round_idx < 2:
+                missing_list = [sha_to_item[s] for s in (missing or []) if s in sha_to_item]
+                if not missing_list:
+                    missing_list = list(sha_to_item.values())
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                    for _ in ex.map(upload_one, missing_list):
+                        uploaded_count += 1
+                continue
+
+            err_msg = err_info.get("message") or raw.decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"Vercel 建立部署失敗 HTTP {status}：{err_msg}")
+
+        if not dep:
+            raise RuntimeError("Vercel 部署未能建立（超過重試次數）")
 
         dep_id = dep["id"]
         dep_url = "https://" + dep["url"]
         deadline = time.time() + 180
         ready_state = "INITIALIZING"
         while time.time() < deadline:
-            poll_url = f"https://api.vercel.com/v13/deployments/{dep_id}?{team_q}" if team_q else f"https://api.vercel.com/v13/deployments/{dep_id}"
-            r = urllib.request.Request(
-                poll_url,
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            with urllib.request.urlopen(r, timeout=30) as resp:
-                info = json.loads(resp.read().decode("utf-8"))
+            poll_path = f"/v13/deployments/{dep_id}?{team_q}" if team_q else f"/v13/deployments/{dep_id}"
+            status, raw = client.request("GET", poll_path, timeout=30, retries=3)
+            if status not in (200, 201):
+                time.sleep(3)
+                continue
+            info = json.loads(raw.decode("utf-8", errors="replace") or "{}")
             ready_state = info.get("readyState") or info.get("state")
             if ready_state == "READY":
                 break
@@ -1020,6 +1075,7 @@ def run_vercel_deploy(mode="preview", reason="Portable 手動部署", generated_
                 raise RuntimeError(f"Vercel build ended in {ready_state}")
             time.sleep(3)
 
+        cached_count = max(0, len(sha_to_item) - uploaded_count)
         live_url = (prod_url or dep_url) if mode == "prod" else dep_url
         live_page_url = (live_url.rstrip("/") + generated_page_url) if generated_page_url else None
         dur = round(time.time() - t0, 1)
@@ -1032,7 +1088,10 @@ def run_vercel_deploy(mode="preview", reason="Portable 手動部署", generated_
             "livePageUrl": live_page_url,
             "durationSec": dur,
             "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
-            "logs": f"Uploaded {len(uploaded)} files (api/* intact, local automation excluded). State={ready_state}.",
+            "logs": (
+                f"Manifest {len(manifest_files)} files, uploaded {uploaded_count} new/changed "
+                f"({cached_count} cached on Vercel, api/* intact, .env/local excluded). State={ready_state}."
+            ),
         }
     except Exception as e:
         result = {
@@ -1043,6 +1102,8 @@ def run_vercel_deploy(mode="preview", reason="Portable 手動部署", generated_
             "durationSec": round(time.time() - t0, 1),
             "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
         }
+    finally:
+        client.close_all()
 
     hist = read_json_file(DEPLOY_HISTORY_PATH, [])
     hist.insert(0, result)
@@ -1078,6 +1139,65 @@ class PortableHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/automation/health":
+            try:
+                import pypdf as _pypdf  # noqa: F401
+                pypdf_ok = True
+            except Exception:
+                pypdf_ok = False
+            tok = get_vercel_token()
+            proj_id = get_config("VERCEL_PROJECT_ID", VERCEL_PROJECT_ID)
+            return self.send_json({
+                "ok": True,
+                "pid": os.getpid(),
+                "portalDir": PORTAL_DIR,
+                "portalExists": os.path.isdir(PORTAL_DIR),
+                "courseDataExists": os.path.isfile(COURSE_DATA_PATH),
+                "pypdfAvailable": pypdf_ok,
+                "vercelLinked": bool(tok and proj_id),
+                "generatedCount": len(read_json_file(GEN_INDEX_PATH, [])),
+                "classroomSourceUrl": get_config("CLASSROOM_SOURCE_URL", CLASSROOM_SOURCE_URL),
+                "studioUiReady": os.path.isfile(AUTOMATION_STUDIO_JS_PATH),
+            })
+
+        if path == "/_automation/automation-studio.js":
+            js_path = AUTOMATION_STUDIO_JS_PATH
+            if not os.path.isfile(js_path):
+                js_path = os.path.join(PORTAL_DIR, "assets", "automation-studio.js")
+            if not os.path.isfile(js_path):
+                return self.send_json({"ok": False, "error": "automation_studio.js not found"}, status=404)
+            with open(js_path, "rb") as f:
+                raw = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path in ("/", "/index.html"):
+            index_path = os.path.join(PORTAL_DIR, "index.html")
+            if os.path.isfile(index_path) and os.path.isfile(AUTOMATION_STUDIO_JS_PATH):
+                with open(index_path, "r", encoding="utf-8") as f:
+                    html_txt = f.read()
+                inject_tag = '<script src="/_automation/automation-studio.js"></script>'
+                if inject_tag not in html_txt and 'assets/automation-studio.js' not in html_txt:
+                    if '<script src="assets/app.js"></script>' in html_txt:
+                        html_txt = html_txt.replace(
+                            '<script src="assets/app.js"></script>',
+                            f'{inject_tag}\n  <script src="assets/app.js"></script>',
+                            1,
+                        )
+                    elif "</body>" in html_txt:
+                        html_txt = html_txt.replace("</body>", f"  {inject_tag}\n</body>", 1)
+                raw = html_txt.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
 
         if path == "/api/automation/local-pdfs":
             pdfs = []
@@ -1341,6 +1461,7 @@ def run_cli_tasks(argv):
     """命令列自動化（不啟動伺服器）：
       --build-pptx "路徑.pptx" [--day=11] [--title=標題] [--no-course]
       --build-all-pptx             解析 portal/day*/ 內所有 .pptx
+      --build-pdf  "路徑.pdf"  [--day=14] [--title=標題] [--no-course]
     回傳 True 表示已處理 CLI 任務。"""
     opts, pos = {}, []
     it = iter(argv)
@@ -1348,12 +1469,43 @@ def run_cli_tasks(argv):
         if a.startswith("--") and "=" in a:
             k, v = a[2:].split("=", 1)
             opts[k] = v
-        elif a in ("--build-pptx", "--day", "--title"):
+        elif a in ("--build-pptx", "--build-pdf", "--day", "--title"):
             opts[a[2:]] = next(it, "")
         elif a.startswith("--"):
             opts[a[2:]] = True
         else:
             pos.append(a)
+    if "build-pdf" in opts:
+        src = opts["build-pdf"] if isinstance(opts["build-pdf"], str) and opts["build-pdf"] else (pos[0] if pos else "")
+        if not src or not os.path.isfile(src):
+            print(f"[ERROR] 找不到 PDF 檔案：{src}", flush=True)
+            sys.exit(2)
+        day = int(opts["day"]) if opts.get("day") else day_num_from_path(os.path.abspath(src))
+        with open(src, "rb") as f:
+            data = f.read()
+        res = parse_pdf_bytes_and_generate(
+            data,
+            os.path.basename(src),
+            title=opts.get("title", "") if isinstance(opts.get("title"), str) else "",
+            target_day_num=day or latest_day_num(),
+            add_to_course="no-course" not in opts,
+        )
+        rec = res["record"]
+        print(json.dumps({
+            "ok": True,
+            "title": rec["title"],
+            "file": rec["relPath"],
+            "url": rec["url"],
+            "pages": rec["numPages"],
+            "docMode": rec.get("docMode"),
+            "steps": rec.get("stepCount"),
+            "svgs": rec.get("svgCount"),
+            "codeBlocks": rec.get("codeBlockCount"),
+            "explainedLines": rec.get("totalExplainedLines"),
+            "quiz": rec.get("quizCount"),
+            "course": res["courseRegistration"],
+        }, ensure_ascii=False, indent=2), flush=True)
+        return True
     if "build-all-pptx" in opts:
         out = []
         for item in list_local_pptx():
@@ -1411,12 +1563,22 @@ def main():
     print("  按 Ctrl + C 即可安全關閉伺服器。", flush=True)
     print("=" * 64, flush=True)
 
+    def _handle_sigterm(signum, frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except Exception:
+        pass
+
     if not no_browser:
         threading.Timer(0.9, lambda: webbrowser.open(url)).start()
 
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
+        pass
+    finally:
         print("\n已停止 Portable 自動化伺服器。", flush=True)
         httpd.server_close()
 

@@ -30,5 +30,13 @@ jobs:
 
       - name: Syntax check & offline knowledge base verification
         run: |
-          python -m py_compile portable_server.py pptx_tutorial.py java_teaching_kb.py
-          python -c "import java_teaching_kb as kb, pptx_tutorial, portable_server; assert len(kb.TOPICS) >= 24; print('Verified topics:', len(kb.TOPICS))"
+          python -m py_compile portable_server.py pptx_tutorial.py pdf_visual_guide.py java_teaching_kb.py packaging/macos/generate_icns.py
+          python -c "import java_teaching_kb as kb, pptx_tutorial, pdf_visual_guide, portable_server; assert len(kb.TOPICS) >= 24; html_out, meta = pdf_visual_guide.render_visual_beginner_guide_html('CI Test', 'ci.pdf', 1, [{'heading':'Step','pageStart':1,'rawText':'','codeBlocks':[{'id':'b1','title':'Test.java','classes':['Test'],'code':'public class Test { static int c=0; public static void main(String[] a){ System.out.println(c); } }','lineCount':1,'concepts':['main 進入點'],'lineByLine':[],'page':1}]}], ['main 進入點']); assert '新手闖關步驟地圖' in html_out and meta['generatorMode'] == 'visual_beginner_guide'; print('Verified topics:', len(kb.TOPICS), 'PDF visual mode:', meta['docMode'])"
+
+      - name: Build & verify macOS clickable app bundle
+        if: runner.os == 'macOS'
+        run: |
+          bash -n 啟動_JAVA共學趣_自動化中心.command
+          bash -n packaging/macos/build_macos_app.sh
+          ./packaging/macos/build_macos_app.sh
+          codesign --verify --deep --strict "JAVA共學趣自動化中心.app"
